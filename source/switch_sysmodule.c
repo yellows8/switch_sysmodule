@@ -21,17 +21,25 @@
 
 extern u32 __start__;
 
+#ifndef DISABLE_IPC
+#error IPC server is no longer supported since this currently uses libnx old-ipc.
+#endif
+
 //size_t __nx_heap_size = 0x2000000*2;//Must be a multiple of 0x2000000.
 
 u32 __nx_applet_type = AppletType_None;
 
-#define INNER_HEAP_SIZE 0x300000
+#ifndef ENABLE_SWITCHSYSMODULE
+#define INNER_HEAP_SIZE 0x1000000
+#else
+#define INNER_HEAP_SIZE 0x100000
+#endif
 size_t nx_inner_heap_size = INNER_HEAP_SIZE;
 char   nx_inner_heap[INNER_HEAP_SIZE];
 
 Handle handlelist[3 + 16];
 u32 handlelist_types[16] = {0};
-s32 server_handles = 3;
+s32 server_handles = 1;
 s32 handlecount;
 
 Service nvdrv_service;
@@ -64,6 +72,12 @@ typedef struct {
 	u32 rawdata[0x100>>2];
 } transport_msg;
 
+typedef struct {
+    u32 count;
+    void* buffers[4];
+    size_t buffer_sizes[4];
+} transport_msg_buffers;
+
 size_t transport_safe_write(void* buffer, size_t size);
 
 void __libnx_initheap(void)
@@ -93,8 +107,8 @@ void log_writedata(void* buffer, size_t size)
 		if(tmpsize > 0x200)tmpsize = 0x200;	
 		memcpy(tmpdata, bufptr, tmpsize);
 
-		if(fwrite(tmpdata, 1, tmpsize, fcmdlog)!=tmpsize)fatalSimple(-2);
-		if(fflush(fcmdlog)==-1)fatalSimple(-3);
+		if(fwrite(tmpdata, 1, tmpsize, fcmdlog)!=tmpsize)fatalThrow(-2);
+		if(fflush(fcmdlog)==-1)fatalThrow(-3);
 
 		size-= tmpsize;
 		bufptr+= tmpsize;
@@ -102,6 +116,7 @@ void log_writedata(void* buffer, size_t size)
 	#endif
 }
 
+#ifndef DISABLE_IPC
 void log_command(IpcParsedCommand *r, u32 session_type, u32 log_data)
 {
 	size_t tmpsize;
@@ -149,28 +164,36 @@ void log_command(IpcParsedCommand *r, u32 session_type, u32 log_data)
 
 	memcpy(armGetTls(), &tmp_cmdbuf[1], 0x7c);
 }
+#endif
 
-Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 cmdid, u32 in_raw_data_insize, u32 *in_raw_data, u32 *out_raw_data, u32 *out_raw_data_count, u32 *stop)
+Result process_ipc_cmds(transport_msg_buffers *b, u32 *cmdbuf, u32 session_type, u32 cmdid, u32 in_raw_data_insize, u32 *in_raw_data, u32 *out_raw_data, u32 *out_raw_data_count, u32 *stop)
 {
 	u64 *raw64_in = (u64*)in_raw_data;
 	u64 *raw64_out = (u64*)out_raw_data;
 	u64 *ptr;
 	//u8 *ptr8;
-	u32 *ptr32;
+	//u32 *ptr32;
 	u64 tmpsize;
-	u32 pos, pos2, pos3;
+	u32 pos;
+	#ifndef DISABLE_IPC
+	u32 pos2, pos3;
 	u32 tmpval0, tmpval1;
 	u32 skiplog = 0;
+        #endif
 
+	#ifndef DISABLE_IPC
 	Handle client_handle=0;
+	#endif
 	Result ret=0;
 
-	FsFileSystem tmpfs;
 	Service tmpserv;
 
+	#ifndef DISABLE_IPC
 	IpcCommand c;
 	ipcInitialize(&c);
+	#endif
 
+	#ifndef DISABLE_IPC
 	if(session_type)//(outdated comment) 0 = custom port, 1 = vi service session, 2 = IApplicationDisplayService session, 3 = IHOSBinderDriver session.
 	{
 		if((session_type==2 || session_type==3 || session_type==4) && cmdid==1 && cmdbuf[0x44>>2]==0xc183001b)skiplog=1;
@@ -217,7 +240,7 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 
 		if(session_type==1 || session_type==2)
 		{
-			//log_command(r, session_type | (ipcDispatch(viGetSession_IHOSBinderDriverRelay())<<8), 1);
+			//log_command(r, session_type | (svcSendSyncRequest(viGetSession_IHOSBinderDriverRelay()->session)<<8), 1);
 
 			struct {
 				u64 magic;
@@ -255,7 +278,7 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 				svcGetProcessId(&raw64_in[0], CUR_PROCESS_HANDLE);
 			}
 
-			ipcDispatch(nvdrv_service.session);
+			svcSendSyncRequest(nvdrv_service.session);
 			if(!skiplog)log_command(r, session_type, 1);
 
 			if(cmdid==3 && r->NumHandles>=2)
@@ -284,8 +307,8 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 				if(vi_sessioncount)
 				{
 					//log_command(r, session_type, 0);
-					//ipcDispatch(viGetSessionService());
-					log_command(r, session_type | (ipcDispatch(viGetSession_IApplicationDisplayService()->session)<<8), 1);
+					//svcSendSyncRequest(viGetSessionService()->session);
+					log_command(r, session_type | (svcSendSyncRequest(viGetSession_IApplicationDisplayService()->session)<<8), 1);
 					return 0;
 				}
 
@@ -318,17 +341,18 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 		}
 		else if(session_type==2 && cmdid!=100)
 		{
-			ipcDispatch(viGetSession_IApplicationDisplayService()->session);
+			svcSendSyncRequest(viGetSession_IApplicationDisplayService()->session);
 		}
 		else if(session_type==3)
 		{
-			ipcDispatch(viGetSession_IHOSBinderDriverRelay()->session);
+			svcSendSyncRequest(viGetSession_IHOSBinderDriverRelay()->session);
 		}
 
 		log_command(r, session_type, 1);
 
 		return 0;
 	}
+	#endif
 
 	switch(cmdid)
 	{
@@ -361,14 +385,20 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 		case 3:
 			if(in_raw_data_insize < 4)return -4;
 
-			raw64_out[0] = svcQueryIoMapping(&raw64_out[1], raw64_in[0], raw64_in[1]);
-			*out_raw_data_count = 4;
+			if (hosversionBefore(10,0,0)) {
+				raw64_out[0] = svcLegacyQueryIoMapping(&raw64_out[1], raw64_in[0], raw64_in[1]);
+				raw64_out[2] = 0;
+			}
+			else {
+				raw64_out[0] = svcQueryMemoryMapping(&raw64_out[1], &raw64_out[2], raw64_in[0], raw64_in[1]);
+			}
+			*out_raw_data_count = 6;
 		break;
 
 		case 4:
 			if(in_raw_data_insize < 2)return -4;
 
-			raw64_out[0] = svcQueryPhysicalAddress(&raw64_out[1], raw64_in[0]);
+			raw64_out[0] = svcQueryPhysicalAddress((PhysicalMemoryInfo*)&raw64_out[1], raw64_in[0]);
 			*out_raw_data_count = 4 * 2;
 		break;
 
@@ -404,10 +434,10 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 		case 11:
 			if(in_raw_data_insize < 4)return -4;
 
-			if(r->NumBuffers)
+			if(b->count)
 			{
-				ptr = r->Buffers[0];
-				tmpsize = r->BufferSizes[0];
+				ptr = b->buffers[0];
+				tmpsize = b->buffer_sizes[0];
 			}
 			else
 			{
@@ -418,7 +448,7 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 			raw64_out[0] = svcReadDebugProcessMemory(ptr, (Handle)raw64_in[0], raw64_in[1], tmpsize);
 
 			*out_raw_data_count = 2;
-			if(r->NumBuffers==0)*out_raw_data_count += (tmpsize>>2);
+			if(b->count==0)*out_raw_data_count += (tmpsize>>2);
 		break;
 
 		/*case 12:
@@ -437,6 +467,7 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 
 		break;*/
 
+		#ifndef DISABLE_IPC
 		case 15:
 
 			pos = 1;
@@ -460,8 +491,8 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 					pos++;
 				}
 
-				if(r->NumBuffers) {
-					for(pos2=0; pos2<r->NumBuffers; pos2++) {
+				if(b->count) {
+					for(pos2=0; pos2<b->count; pos2++) {
 						tmpval0 = (in_raw_data[pos] >> (8*pos2)) & 0x0f;
 						tmpval1 = ((in_raw_data[pos] >> (8*pos2)) & 0xf0) >> 4;
 
@@ -472,23 +503,23 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 							break;
 
 							case 1:
-								ipcAddSendBuffer(&c, r->Buffers[pos2], r->BufferSizes[pos2], tmpval1);
+								ipcAddSendBuffer(&c, b->buffers[pos2], b->buffer_sizes[pos2], tmpval1);
 							break;
 
 							case 2:
-								ipcAddRecvBuffer(&c, r->Buffers[pos2], r->BufferSizes[pos2], tmpval1);
+								ipcAddRecvBuffer(&c, b->buffers[pos2], b->buffer_sizes[pos2], tmpval1);
 							break;
 
 							case 3:
-								ipcAddExchBuffer(&c, r->Buffers[pos2], r->BufferSizes[pos2], tmpval1);
+								ipcAddExchBuffer(&c, b->buffers[pos2], b->buffer_sizes[pos2], tmpval1);
 							break;
 
 							case 4:
-								ipcAddSendStatic(&c, r->Buffers[pos2], r->BufferSizes[pos2], tmpval1);
+								ipcAddSendStatic(&c, b->buffers[pos2], b->buffer_sizes[pos2], tmpval1);
 							break;
 
 							case 5:
-								ipcAddRecvStatic(&c, r->Buffers[pos2], r->BufferSizes[pos2], tmpval1);
+								ipcAddRecvStatic(&c, b->buffers[pos2], b->buffer_sizes[pos2], tmpval1);
 							break;
 						}
 
@@ -504,7 +535,7 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 
 				memcpy(raw, &in_raw_data[pos], (in_raw_data_insize-pos)<<2);
 
-				ret = ipcDispatch(in_raw_data[0]);
+				ret = svcSendSyncRequest(in_raw_data[0]);
 			}
 
 			IpcParsedCommand tmpr;
@@ -546,6 +577,7 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 
 			return ret;
 		break;
+		#endif
 
 		case 16:
 			ret = smGetService(&tmpserv, (char*)in_raw_data);
@@ -561,8 +593,8 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 		break;
 
 		case 18:
-			if(r->NumBuffers==0)return -4;
-			ret = svcGetProcessList((u32*)&raw64_out[0], r->Buffers[0], r->BufferSizes[0]>>3);
+			if(b->count==0)return -4;
+			ret = svcGetProcessList((s32*)&raw64_out[0], b->buffers[0], b->buffer_sizes[0]>>3);
 			*out_raw_data_count = 1;
 			return ret;
 		break;
@@ -575,10 +607,10 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 		case 20:
 			if(in_raw_data_insize < 4)return -4;
 
-			if(r->NumBuffers)
+			if(b->count)
 			{
-				ptr = r->Buffers[0];
-				tmpsize = r->BufferSizes[0];
+				ptr = b->buffers[0];
+				tmpsize = b->buffer_sizes[0];
 			}
 			else
 			{
@@ -589,15 +621,15 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 			raw64_out[0] = 1337; memcpy(ptr, (void*)raw64_in[0], tmpsize);
 
 			*out_raw_data_count = 2;
-			if(r->NumBuffers==0)*out_raw_data_count += (tmpsize>>2);
+			if(b->count==0)*out_raw_data_count += (tmpsize>>2);
 		break;
 		case 21:
 			if(in_raw_data_insize < 4)return -4;
 
-			if(r->NumBuffers)
+			if(b->count)
 			{
-				ptr = r->Buffers[0];
-				tmpsize = r->BufferSizes[0];
+				ptr = b->buffers[0];
+				tmpsize = b->buffer_sizes[0];
 			}
 			else
 			{
@@ -621,7 +653,7 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 		break;*/
 
 		case 25:
-			ret = accountInitialize();
+			ret = accountInitialize(AccountServiceType_Application);
 			if(R_FAILED(ret)) return ret;
 
 			ret = accountGetLastOpenedUser((AccountUid*)&raw64_out[0]);
@@ -632,44 +664,40 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 
 		case 26:
 			if(in_raw_data_insize < 8)return -4;
-			if(r->NumBuffers==0)return -4;
+			if(b->count==0)return -4;
 
 			if(raw64_in[3]==0)
 			{
-				ret = fsMount_SaveData(&tmpfs, raw64_in[0], (AccountUid*)&raw64_in[1]);
+				ret = fsdevMountSaveData(b->buffers[0], raw64_in[0], *((AccountUid*)&raw64_in[1]));
 			}
 			else
 			{
-				ret = fsMount_SystemSaveData(&tmpfs, raw64_in[0]);
+				ret = fsdevMountSystemSaveData(b->buffers[0], FsSaveDataSpaceId_System, raw64_in[0], *((AccountUid*)&raw64_in[1]));
 			}
-			if(R_FAILED(ret)) return ret;
-
-			ret = fsdevMountDevice(r->Buffers[0], tmpfs);
-			if(ret!=-1)ret = 0;
 			return ret;
 		break;
 
 		case 27:
-			if(r->NumBuffers==0)return -4;
-			return fsdevUnmountDevice(r->Buffers[0]);
+			if(b->count==0)return -4;
+			return fsdevUnmountDevice(b->buffers[0]);
 		break;
 
 		case 28:
-			if(r->NumBuffers==0)return -4;
-			return fsdevCommitDevice(r->Buffers[0]);
+			if(b->count==0)return -4;
+			return fsdevCommitDevice(b->buffers[0]);
 		break;
 
 		case 29:
-			if(r->NumBuffers<2)return -4;
+			if(b->count<2)return -4;
 
 			DIR *d;
 			struct dirent *direntry = NULL;
 
-			d = opendir(r->Buffers[0]);
+			d = opendir(b->buffers[0]);
 			if(d==NULL)return errno;//-16;
 
-			u8 *tmp_ptr = r->Buffers[1];
-			tmpsize = r->BufferSizes[1];
+			u8 *tmp_ptr = b->buffers[1];
+			tmpsize = b->buffer_sizes[1];
 			pos=0;
 			while((direntry = readdir(d)))
 			{
@@ -689,10 +717,10 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 		break;
 
 		case 30:
-			if(r->NumBuffers==0)return -4;
+			if(b->count==0)return -4;
 			struct stat mystat;
 
-			ret = stat(r->Buffers[0], &mystat);
+			ret = stat(b->buffers[0], &mystat);
 			if(ret!=0)return ret;
 
 			memcpy(&raw64_out[0], &mystat, sizeof(mystat));
@@ -702,11 +730,11 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 
 		case 31:
 			if(in_raw_data_insize < 4)return -4;
-			if(r->NumBuffers < 3)return -4;
+			if(b->count < 3)return -4;
 
 			FILE *tmpf;
 
-			tmpf = fopen(r->Buffers[0], r->Buffers[1]);
+			tmpf = fopen(b->buffers[0], b->buffers[1]);
 			if(tmpf==NULL)return -10;
 
 			if(raw64_in[0])
@@ -721,11 +749,11 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 
 			if(raw64_in[1]==0)
 			{
-				raw64_out[0] = fread(r->Buffers[2], 1, r->BufferSizes[2], tmpf);
+				raw64_out[0] = fread(b->buffers[2], 1, b->buffer_sizes[2], tmpf);
 			}
 			else
 			{
-				raw64_out[0] = fwrite(r->Buffers[2], 1, r->BufferSizes[2], tmpf);
+				raw64_out[0] = fwrite(b->buffers[2], 1, b->buffer_sizes[2], tmpf);
 			}
 
 			fclose(tmpf);
@@ -733,17 +761,17 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 		break;
 
 		case 32:
-			if(r->NumBuffers==0)return -4;
-			return unlink(r->Buffers[0]);
+			if(b->count==0)return -4;
+			return unlink(b->buffers[0]);
 		break;
 
 		case 34:
 			if(in_raw_data_insize < 4)return -4;
 
-			if(r->NumBuffers)
+			if(b->count)
 			{
-				ptr = r->Buffers[0];
-				tmpsize = r->BufferSizes[0];
+				ptr = b->buffers[0];
+				tmpsize = b->buffer_sizes[0];
 			}
 			else
 			{
@@ -759,6 +787,7 @@ Result process_ipc_cmds(IpcParsedCommand *r, u32 *cmdbuf, u32 session_type, u32 
 	return 0;
 }
 
+#ifndef DISABLE_IPC
 void process_ipc(u32 *cmdbuf, u32 session_type)
 {
 	u32 out_wordcount = 2 + 4;
@@ -792,8 +821,9 @@ void process_ipc(u32 *cmdbuf, u32 session_type)
 	cmdbuf[6] = retval;
 	cmdbuf[7] = 0;
 }
+#endif
 
-Result process_usb(IpcParsedCommand *r, u32 *rawdata, u32 *raw_data_size, u32 cmdid, u32 *stop)
+Result process_usb(transport_msg_buffers *b, u32 *rawdata, u32 *raw_data_size, u32 cmdid, u32 *stop)
 {
 	Result ret=0;
 	u32 out_rawdata_size = 0;
@@ -802,7 +832,7 @@ Result process_usb(IpcParsedCommand *r, u32 *rawdata, u32 *raw_data_size, u32 cm
 
 	memset(out_rawdata, 0, sizeof(out_rawdata));
 
-	ret = process_ipc_cmds(r, NULL, 0, cmdid, *raw_data_size, rawdata, out_rawdata, &out_rawdata_size, stop);
+	ret = process_ipc_cmds(b, NULL, 0, cmdid, *raw_data_size, rawdata, out_rawdata, &out_rawdata_size, stop);
 
 	memcpy(rawdata, out_rawdata, sizeof(out_rawdata));
 	*raw_data_size = out_rawdata_size;
@@ -919,9 +949,9 @@ void process_rpc_cmd(u32 *stop)
 
 	u8 *buffers[4];
 
-	IpcParsedCommand r;
+	transport_msg_buffers b;
 
-	memset(&r, 0, sizeof(r));
+	memset(&b, 0, sizeof(b));
 	memset(buffers, 0, sizeof(buffers));
 
 	tmp_size = transport_safe_read(&msg, sizeof(msg));
@@ -957,9 +987,9 @@ void process_rpc_cmd(u32 *stop)
 					}
 				}
 
-				r.Buffers[r.NumBuffers] = buffers[pos];
-				r.BufferSizes[r.NumBuffers] = msg.buffer_sizes[pos];
-				r.NumBuffers++;
+				b.buffers[b.count] = buffers[pos];
+				b.buffer_sizes[b.count] = msg.buffer_sizes[pos];
+				b.count++;
 			}
 			else
 			{
@@ -981,7 +1011,7 @@ void process_rpc_cmd(u32 *stop)
 	if(R_SUCCEEDED(ret))
 	{
 		msg.raw_data_size--;
-		msg.rawdata[0] = process_usb(&r, &msg.rawdata[1], &msg.raw_data_size, msg.rawdata[0], stop);
+		msg.rawdata[0] = process_usb(&b, &msg.rawdata[1], &msg.raw_data_size, msg.rawdata[0], stop);
 		msg.raw_data_size++;
 	}
 	else
@@ -1016,8 +1046,14 @@ void rpc_handler(void* arg)
 
 	usb_interface = 0;
 
-	ret = usbCommsInitializeEx(1, &info);
-	if(R_FAILED(ret)) fatalSimple(ret);
+        consoleUpdate(NULL);
+        printf("usbCommsInitializeEx...\n");
+        consoleUpdate(NULL);
+
+	ret = usbCommsInitializeEx(1, &info, 0x057E, 0x3000);
+        printf("usbCommsInitializeEx(): 0x%x\n", ret);
+        consoleUpdate(NULL);
+	if(R_FAILED(ret)) fatalThrow(ret);
 	#endif
 
         sock_listenfd = -1;
@@ -1077,7 +1113,12 @@ void rpc_handler(void* arg)
 	socketExit();
 
 	#ifndef DISABLE_USB
+	printf("usbCommsExit...\n");
+        consoleUpdate(NULL);
 	usbCommsExit();
+
+	printf("usbCommsExit done.\n");
+        consoleUpdate(NULL);
 	#endif
 }
 
@@ -1086,15 +1127,30 @@ void switch_sysmodule_rpc_initialize()
 	Result ret=0;
 	static Thread rpc_thread;
 
-	ret = threadCreate(&rpc_thread, rpc_handler, 0, 0x4000, 28, -2);
-	if (R_FAILED(ret)) fatalSimple(ret);
+	ret = threadCreate(&rpc_thread, rpc_handler, 0, NULL, 0x4000, 28, -2);
+	if (R_FAILED(ret)) fatalThrow(ret);
 
 	ret = threadStart(&rpc_thread);
-	if (R_FAILED(ret)) fatalSimple(ret);
+	if (R_FAILED(ret)) fatalThrow(ret);
 }
 
 Result ipc_handler()
 {
+	#ifdef ENABLE_LOGGING_SERVICES
+	server_handles+= 2;
+	#endif
+	#ifdef MITM_NVDRV
+	server_handles++;
+	#endif
+	handlecount = server_handles;
+
+	switch_sysmodule_rpc_initialize();
+
+	#ifdef DISABLE_IPC
+	while(1)svcSleepThread(1000000000);
+	return 0;
+	#else
+
 	Result ret = 0;
 	Result ret2 = 0;
 	Handle replyTarget=0;
@@ -1104,24 +1160,19 @@ Result ipc_handler()
 	u32 *cmdbuf = armGetTls();
 	s32 pos;
 
-	handlecount = server_handles;
-
-	switch_sysmodule_rpc_initialize();
-
-	#ifdef DISABLE_IPC
-	while(1)svcSleepThread(1000000000);
-	#endif
-
 	//ret = svcManageNamedPort(&handlelist[0], "hax", 1);
-	ret = smRegisterService(&handlelist[0], "hax", false, 1);
+	ret = smRegisterService(&handlelist[0], smEncodeName("hax"), false, 1);
 	if(R_FAILED(ret))return ret | 8;
 
+        #ifdef ENABLE_LOGGING_SERVICES
 	ret = smRegisterService(&handlelist[1], "vilog", false, 10);
 	if(R_FAILED(ret))return ret | 12;
 
 	ret = smRegisterService(&handlelist[2], "nvlog", false, 10);
 	if(R_FAILED(ret))return ret | 12;
+	#endif
 
+	#ifdef MITM_NVDRV
 	if(server_handles >= 4)
 	{
 	ret = smGetService(&nvdrv_service, "nvdrv");
@@ -1133,13 +1184,14 @@ Result ipc_handler()
 	ret = smRegisterService(&handlelist[3], "nvdrv", false, 10);
 	if(R_FAILED(ret))return ret | 12;
 	}
+	#endif
 
 	#ifdef ENABLE_LOGGING
 	fcmdlog = fopen("/switch_cmdlog.bin", "wb");
-	if(fcmdlog==NULL)fatalSimple(-1);
+	if(fcmdlog==NULL)fatalThrow(-1);
 	#endif
 
-	while(R_SUCCEEDED(ret = svcWaitSynchronization(&handleindex, handlelist, handlecount, U64_MAX)))
+	while(R_SUCCEEDED(ret = svcWaitSynchronization(&handleindex, handlelist, handlecount, UINT64_MAX)))
 	{
 		if(handleindex<0 || handleindex>=handlecount)
 		{
@@ -1165,7 +1217,7 @@ Result ipc_handler()
 		{
 			replyTarget = 0;
 			tmpindex = handleindex;
-			if(R_SUCCEEDED(ret2 = svcReplyAndReceive(&handleindex, &handlelist[tmpindex], 1, replyTarget, U64_MAX)))
+			if(R_SUCCEEDED(ret2 = svcReplyAndReceive(&handleindex, &handlelist[tmpindex], 1, replyTarget, UINT64_MAX)))
 			{
 				if(handleindex!=0)
 				{
@@ -1198,16 +1250,21 @@ Result ipc_handler()
 	}
 
 	return ret | 14;
+	#endif
 }
 
-#ifndef ENABLE_SWITCHSYSMODULE
+#ifndef DISABLE_MAIN
 int main(int argc, char **argv)
 {
 	Result ret=0;
 
+        consoleInit(NULL);
+
 	ret = ipc_handler();
 
-	if(R_FAILED(ret))fatalSimple(ret + (1000<<9));
+	if(R_FAILED(ret))fatalThrow(ret + (1000<<9));
+
+        consoleExit(NULL);
 
 	return 0;
 }
