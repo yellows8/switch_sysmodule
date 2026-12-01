@@ -22,6 +22,10 @@
 extern u32 __start__;
 
 #ifndef DISABLE_IPC
+#error IPC is no longer supported since this currently uses libnx old-ipc.
+#endif
+
+#ifndef DISABLE_IPC_SERVER
 #error IPC server is no longer supported since this currently uses libnx old-ipc.
 #endif
 
@@ -55,9 +59,11 @@ u32 vi_sessioncount = 0;
 
 FILE *fcmdlog;
 
+#ifndef DISABLE_RPC
 static u32 usb_interface=0;
 
-int sock_listenfd = -1, sock_datafd = -1;
+static int sock_listenfd = -1, sock_datafd = -1;
+#endif
 
 #define NXSM_MAGIC 0x4d53584e
 #define NXSM_VERSION 1
@@ -93,6 +99,38 @@ void __libnx_initheap(void)
 	fake_heap_end   = (char*)addr + size;
 }
 
+#ifndef ENABLE_SWITCHSYSMODULE
+void __attribute__((weak)) __appInit(void)
+{
+    Result rc;
+
+    // Initialize default services.
+    rc = smInitialize();
+    if (R_FAILED(rc))
+        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_SM));
+
+    if (hosversionGet() == 0) {
+        rc = setsysInitialize();
+        if (R_SUCCEEDED(rc)) {
+            SetSysFirmwareVersion fw;
+            rc = setsysGetFirmwareVersion(&fw);
+            if (R_SUCCEEDED(rc))
+                hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+            setsysExit();
+        }
+    }
+
+    #ifndef DISABLE_FS
+    rc = fsInitialize();
+    if (R_FAILED(rc))
+        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_FS));
+
+    fsdevMountSdmc();
+    __libnx_init_cwd();
+    #endif
+}
+#endif
+
 void log_writedata(void* buffer, size_t size)
 {
 	#ifdef ENABLE_LOGGING
@@ -116,7 +154,8 @@ void log_writedata(void* buffer, size_t size)
 	#endif
 }
 
-#ifndef DISABLE_IPC
+#ifndef DISABLE_IPC_SERVER
+#if ENABLE_LOGGING_SERVICES || MITM_NVDRV
 void log_command(IpcParsedCommand *r, u32 session_type, u32 log_data)
 {
 	size_t tmpsize;
@@ -165,6 +204,7 @@ void log_command(IpcParsedCommand *r, u32 session_type, u32 log_data)
 	memcpy(armGetTls(), &tmp_cmdbuf[1], 0x7c);
 }
 #endif
+#endif
 
 Result process_ipc_cmds(transport_msg_buffers *b, u32 *cmdbuf, u32 session_type, u32 cmdid, u32 in_raw_data_insize, u32 *in_raw_data, u32 *out_raw_data, u32 *out_raw_data_count, u32 *stop)
 {
@@ -178,12 +218,14 @@ Result process_ipc_cmds(transport_msg_buffers *b, u32 *cmdbuf, u32 session_type,
 	#ifndef DISABLE_IPC
 	u32 pos2, pos3;
 	u32 tmpval0, tmpval1;
-	u32 skiplog = 0;
         #endif
 
-	#ifndef DISABLE_IPC
+	#ifndef DISABLE_IPC_SERVER
+	u32 skiplog = 0;
+
 	Handle client_handle=0;
 	#endif
+
 	Result ret=0;
 
 	Service tmpserv;
@@ -193,7 +235,8 @@ Result process_ipc_cmds(transport_msg_buffers *b, u32 *cmdbuf, u32 session_type,
 	ipcInitialize(&c);
 	#endif
 
-	#ifndef DISABLE_IPC
+	#ifndef DISABLE_IPC_SERVER
+	#if ENABLE_LOGGING_SERVICES || MITM_NVDRV
 	if(session_type)//(outdated comment) 0 = custom port, 1 = vi service session, 2 = IApplicationDisplayService session, 3 = IHOSBinderDriver session.
 	{
 		if((session_type==2 || session_type==3 || session_type==4) && cmdid==1 && cmdbuf[0x44>>2]==0xc183001b)skiplog=1;
@@ -352,6 +395,7 @@ Result process_ipc_cmds(transport_msg_buffers *b, u32 *cmdbuf, u32 session_type,
 
 		return 0;
 	}
+	#endif
 	#endif
 
 	switch(cmdid)
@@ -787,7 +831,7 @@ Result process_ipc_cmds(transport_msg_buffers *b, u32 *cmdbuf, u32 session_type,
 	return 0;
 }
 
-#ifndef DISABLE_IPC
+#ifndef DISABLE_IPC_SERVER
 void process_ipc(u32 *cmdbuf, u32 session_type)
 {
 	u32 out_wordcount = 2 + 4;
@@ -823,6 +867,7 @@ void process_ipc(u32 *cmdbuf, u32 session_type)
 }
 #endif
 
+#ifndef DISABLE_RPC
 Result process_usb(transport_msg_buffers *b, u32 *rawdata, u32 *raw_data_size, u32 cmdid, u32 *stop)
 {
 	Result ret=0;
@@ -1032,7 +1077,9 @@ void process_rpc_cmd(u32 *stop)
 		}
 	}
 }
+#endif
 
+#ifndef DISABLE_RPC
 void rpc_handler(void* arg)
 {
 	u32 stop=0;
@@ -1046,13 +1093,17 @@ void rpc_handler(void* arg)
 
 	usb_interface = 0;
 
+	#ifndef ENABLE_SWITCHSYSMODULE
         consoleUpdate(NULL);
         printf("usbCommsInitializeEx...\n");
         consoleUpdate(NULL);
+        #endif
 
 	ret = usbCommsInitializeEx(1, &info, 0x057E, 0x3000);
+	#ifndef ENABLE_SWITCHSYSMODULE
         printf("usbCommsInitializeEx(): 0x%x\n", ret);
         consoleUpdate(NULL);
+	#endif
 	if(R_FAILED(ret)) fatalThrow(ret);
 	#endif
 
@@ -1113,15 +1164,21 @@ void rpc_handler(void* arg)
 	socketExit();
 
 	#ifndef DISABLE_USB
+	#ifndef ENABLE_SWITCHSYSMODULE
 	printf("usbCommsExit...\n");
         consoleUpdate(NULL);
+        #endif
 	usbCommsExit();
 
+	#ifndef ENABLE_SWITCHSYSMODULE
 	printf("usbCommsExit done.\n");
         consoleUpdate(NULL);
+        #endif
 	#endif
 }
+#endif
 
+#ifndef DISABLE_RPC
 void switch_sysmodule_rpc_initialize()
 {
 	Result ret=0;
@@ -1133,10 +1190,11 @@ void switch_sysmodule_rpc_initialize()
 	ret = threadStart(&rpc_thread);
 	if (R_FAILED(ret)) fatalThrow(ret);
 }
+#endif
 
 Result ipc_handler()
 {
-	#ifdef ENABLE_LOGGING_SERVICES
+	#ifdef ENABLE_LOGGING_SERVICES // NOTE: These defines aren't used properly elsewhere, for session_type.
 	server_handles+= 2;
 	#endif
 	#ifdef MITM_NVDRV
@@ -1144,9 +1202,11 @@ Result ipc_handler()
 	#endif
 	handlecount = server_handles;
 
+	#ifndef DISABLE_RPC
 	switch_sysmodule_rpc_initialize();
+	#endif
 
-	#ifdef DISABLE_IPC
+	#ifdef DISABLE_IPC_SERVER
 	while(1)svcSleepThread(1000000000);
 	return 0;
 	#else
@@ -1258,13 +1318,17 @@ int main(int argc, char **argv)
 {
 	Result ret=0;
 
+	#ifndef ENABLE_SWITCHSYSMODULE
         consoleInit(NULL);
+        #endif
 
 	ret = ipc_handler();
 
 	if(R_FAILED(ret))fatalThrow(ret + (1000<<9));
 
+	#ifndef ENABLE_SWITCHSYSMODULE
         consoleExit(NULL);
+        #endif
 
 	return 0;
 }
